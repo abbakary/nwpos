@@ -136,18 +136,24 @@ def api_create_invoice_from_upload(request):
     """
     Step 2: Create/update customer, order, and invoice from extracted invoice data.
     This is called after user confirms extracted data.
-    
+
+    IMPORTANT: This endpoint PREVENTS DUPLICATE CUSTOMER CREATION:
+    - If a customer already exists (by name+phone match), it uses the existing customer
+    - If a started order is provided, it updates that order with the extracted data
+    - Customer info from extraction is used to UPDATE the existing customer, not create new
+
     POST fields:
-      - selected_order_id (optional): Existing started order to update
+      - selected_order_id (optional): Existing started order to update/link to
+      - customer_id (optional): Pre-selected customer ID (overrides name/phone matching)
       - plate (optional): Vehicle plate number
-      
+
       Customer fields:
       - customer_name: Customer full name
       - customer_phone: Customer phone number
       - customer_email (optional): Customer email
       - customer_address (optional): Customer address
       - customer_type: personal|company|ngo|government
-      
+
       Invoice fields:
       - invoice_number: Invoice number from invoice
       - invoice_date: Invoice date
@@ -155,12 +161,12 @@ def api_create_invoice_from_upload(request):
       - tax_amount: Tax/VAT amount
       - total_amount: Total amount
       - notes (optional): Additional notes
-      
+
       Line items (arrays):
       - item_description[]: Item description
       - item_qty[]: Item quantity
       - item_price[]: Item unit price
-      
+
     Returns:
       - success: true/false
       - invoice_id: Created invoice ID
@@ -169,7 +175,7 @@ def api_create_invoice_from_upload(request):
       - redirect_url: URL to view created invoice
     """
     user_branch = get_user_branch(request.user)
-    
+
     try:
         with transaction.atomic():
             # Collect basic customer fields
@@ -190,41 +196,54 @@ def api_create_invoice_from_upload(request):
             org_name = (request.POST.get('organization_name') or '').strip() or None
             tax_num = (request.POST.get('tax_number') or '').strip() or None
 
-            # Use centralized service which does proper deduplication
+            # Check if customer_id is pre-selected (from customer_detail or similar)
+            customer_id = request.POST.get('customer_id')
+            if customer_id:
+                try:
+                    customer_obj = Customer.objects.get(id=int(customer_id), branch=user_branch)
+                    logger.info(f"Using pre-selected customer {customer_obj.id} for invoice upload")
+                except (Customer.DoesNotExist, ValueError):
+                    logger.warning(f"Pre-selected customer {customer_id} not found, will search by name/phone")
+                    customer_obj = None
+            else:
+                customer_obj = None
+
+            # If no pre-selected customer, use centralized service which does proper deduplication
             # This method will:
             # 1. Check if customer exists by name+phone+organization+tax (with phone normalization)
             # 2. If found, update contact info and return existing customer
             # 3. If NOT found, create new customer
-            try:
-                customer_obj, created = CustomerService.create_or_get_customer(
-                    branch=user_branch,
-                    full_name=customer_name,
-                    phone=customer_phone,
-                    email=customer_email,
-                    address=customer_address,
-                    customer_type=customer_type,
-                    organization_name=org_name,
-                    tax_number=tax_num,
-                    create_if_missing=True
-                )
+            if not customer_obj:
+                try:
+                    customer_obj, created = CustomerService.create_or_get_customer(
+                        branch=user_branch,
+                        full_name=customer_name,
+                        phone=customer_phone,
+                        email=customer_email,
+                        address=customer_address,
+                        customer_type=customer_type,
+                        organization_name=org_name,
+                        tax_number=tax_num,
+                        create_if_missing=True
+                    )
 
-                if not customer_obj:
+                    if not customer_obj:
+                        return JsonResponse({
+                            'success': False,
+                            'message': 'Failed to create or find customer'
+                        })
+
+                    if created:
+                        logger.info(f"Created new customer from invoice upload: {customer_obj.id} - {customer_name}")
+                    else:
+                        logger.info(f"Found existing customer for invoice upload: {customer_obj.id} - {customer_name}")
+
+                except Exception as e:
+                    logger.error(f"Error in customer creation/lookup for invoice: {e}")
                     return JsonResponse({
                         'success': False,
-                        'message': 'Failed to create or find customer'
+                        'message': f'Error processing customer: {str(e)}'
                     })
-
-                if created:
-                    logger.info(f"Created new customer from invoice upload: {customer_obj.id} - {customer_name}")
-                else:
-                    logger.info(f"Found existing customer for invoice upload: {customer_obj.id} - {customer_name}")
-
-            except Exception as e:
-                logger.error(f"Error in customer creation/lookup for invoice: {e}")
-                return JsonResponse({
-                    'success': False,
-                    'message': f'Error processing customer: {str(e)}'
-                })
 
             # Get or create vehicle if plate provided
             vehicle = None
