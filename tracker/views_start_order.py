@@ -726,6 +726,11 @@ def api_create_order_from_modal(request):
     Create order from modal form submission or invoice upload.
     Accepts form data with order type, customer type, and extracted details.
 
+    IMPORTANT: Prevents duplicate customer creation:
+    - If customer_id is provided, uses existing customer and SKIPS customer creation logic
+    - Extracts and validates customer data from form only if customer_id NOT provided
+    - For pre-selected customers, updates their info with extracted data if more complete
+
     Form fields:
       - order_type: 'service', 'sales', 'inquiry', or 'upload'
       - customer_id: (optional) existing customer ID for pre-selected customer
@@ -750,12 +755,30 @@ def api_create_order_from_modal(request):
     try:
         user_branch = get_user_branch(request.user)
 
-        # Check if customer_id is provided (pre-selected customer from order creation page)
+        # Check if customer_id is provided (pre-selected customer from customer_detail or similar)
         customer_id = request.POST.get('customer_id')
         if customer_id:
             # Use existing customer - do NOT create new one
             try:
                 customer = Customer.objects.get(id=int(customer_id), branch=user_branch)
+                logger.info(f"Using pre-selected customer {customer.id} for order creation")
+
+                # Optionally update customer info if more complete data is provided
+                extracted_name = request.POST.get('customer_name', '').strip()
+                extracted_email = request.POST.get('email', '').strip() or None
+                extracted_address = request.POST.get('address', '').strip() or None
+
+                updated = False
+                if extracted_email and not customer.email:
+                    customer.email = extracted_email
+                    updated = True
+                if extracted_address and not customer.address:
+                    customer.address = extracted_address
+                    updated = True
+                if updated:
+                    customer.save(update_fields=['email', 'address'])
+                    logger.info(f"Updated pre-selected customer {customer.id} with extracted info")
+
             except (Customer.DoesNotExist, ValueError):
                 return JsonResponse({
                     'success': False,
